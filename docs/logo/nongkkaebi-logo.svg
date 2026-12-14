@@ -1,0 +1,26 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 512 512" width="512" height="512">
+  <rect width="512" height="512" fill="#41742a"/>
+  <!-- 땅 -->
+  <ellipse cx="256" cy="452" rx="168" ry="22" fill="#335b24"/>
+  <!-- 새싹 줄기 -->
+  <path d="M256 196 C256 162 253 140 248 120" fill="none" stroke="#c3dfaa" stroke-width="14" stroke-linecap="round"/>
+  <!-- 왼쪽 잎 -->
+  <path d="M246 122 C206 128 168 108 154 70 C196 62 236 82 246 122 Z" fill="#9bc97a"/>
+  <!-- 오른쪽 잎 -->
+  <path d="M248 116 C262 72 304 46 352 54 C342 102 300 126 248 116 Z" fill="#c3dfaa"/>
+  <!-- 도깨비 뿔 (양쪽) -->
+  <path d="M150 236 L160 168 C162 158 172 158 176 166 L206 224 Z" fill="#e7a417" stroke="#e7a417" stroke-width="10" stroke-linejoin="round"/>
+  <path d="M362 236 L352 168 C350 158 340 158 336 166 L306 224 Z" fill="#e7a417" stroke="#e7a417" stroke-width="10" stroke-linejoin="round"/>
+  <!-- 얼굴 -->
+  <path d="M256 190 C352 190 410 250 410 330 C410 404 344 446 256 446 C168 446 102 404 102 330 C102 250 160 190 256 190 Z" fill="#fffdf8"/>
+  <!-- 볼 -->
+  <ellipse cx="170" cy="362" rx="26" ry="16" fill="#fde0d9"/>
+  <ellipse cx="342" cy="362" rx="26" ry="16" fill="#fde0d9"/>
+  <!-- 눈 -->
+  <ellipse cx="200" cy="320" rx="17" ry="22" fill="#24301f"/>
+  <ellipse cx="312" cy="320" rx="17" ry="22" fill="#24301f"/>
+  <circle cx="206" cy="311" r="6" fill="#fffdf8"/>
+  <circle cx="318" cy="311" r="6" fill="#fffdf8"/>
+  <!-- 입 -->
+  <path d="M236 372 C246 386 266 386 276 372" fill="none" stroke="#24301f" stroke-width="9" stroke-linecap="round"/>
+</svg>
