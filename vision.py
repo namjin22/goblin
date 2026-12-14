@@ -57,18 +57,54 @@ class Vision:
         # [중요] Windows 기본 백엔드(MSMF)는 여는 데 20초 가까이 걸리고,
         # 촬영 중간에 "can't grab frame" 에러로 프레임을 계속 못 읽는 경우가
         # 실측됐다. DirectShow(CAP_DSHOW)가 훨씬 빠르고(7초대) 안정적이었다.
-        backend = cv2.CAP_DSHOW if sys.platform.startswith("win") else 0
-        self.cap = cv2.VideoCapture(cam_index, backend)
-        if not self.cap.isOpened():
-            raise RuntimeError("웹캠을 열 수 없다. cam_index를 확인할 것.")
+        self._backend = cv2.CAP_DSHOW if sys.platform.startswith("win") else 0
+        self._cam_index = cam_index
+        self.cap = None
+        self._last_open_try = 0.0
+        self._read_fails = 0
+        # [중요] 못 열어도 죽거나 가짜 화면으로 바꾸지 않는다. 윈도우 카메라 앱 같은 다른
+        # 프로그램이 카메라를 잡고 있으면 못 여는데, 예전에는 그때 조용히 "가짜 화면(Mock)"으로
+        # 바꿔서 실물 운영 중에 가짜 브릭이 보였다(2026-10-08 부스). 이제는 연결이 안 됐다고
+        # 알리고(camera_ok=False), 카메라가 풀리면 서버를 껐다 켜지 않아도 저절로 다시 연결한다.
+        if not self._try_open():
+            print("[VISION] 웹캠(%d번)을 아직 열 수 없다. 다른 프로그램(윈도우 카메라 앱 등)이 "
+                  "쓰고 있는지 확인할 것. 계속 다시 시도한다." % cam_index)
         self.calib = self.load_calib()
         self._model = None
         self._class_map = None
         self._preprocess = None
         self._model_tried = False
-        time.sleep(1)   # 카메라 노출 안정화
+        # 마지막 분류의 클래스별 확률 {"lettuce": 0.93, ...}. 웹 화면의 확률 막대용.
+        # 모델이 없거나 추론이 실패해 HSV 폴백으로 갔으면 None.
+        self.last_probs = None
+
+    # ------------------------------------------------------ 카메라 연결
+    def _try_open(self):
+        self._last_open_try = time.time()
+        cap = self.cv2.VideoCapture(self._cam_index, self._backend)
+        if cap is not None and cap.isOpened():
+            self.cap = cap
+            self._read_fails = 0
+            time.sleep(1)   # 카메라 노출 안정화
+            print("[VISION] 웹캠(%d번) 연결됨" % self._cam_index)
+            return True
+        if cap is not None:
+            cap.release()
+        self.cap = None
+        return False
+
+    @property
+    def camera_ok(self):
+        return self.cap is not None and self.cap.isOpened()
 
     # ------------------------------------------------------ 딥러닝 모델
+    def reload_model(self):
+        """학습이 끝난 새 모델을 다음 분류부터 쓰게 한다 (프로그램을 다시 켤 필요 없다)."""
+        self._model = None
+        self._class_map = None
+        self._preprocess = None
+        self._model_tried = False
+
     def _load_model(self):
         """학습된 분류기를 지연 로드한다 (한 번만 시도).
 
@@ -126,8 +162,20 @@ class Vision:
 
     # ------------------------------------------------------ 캡처
     def capture(self):
+        """프레임 한 장. 카메라가 없거나 못 읽으면 None (4초마다 다시 연결을 시도한다)."""
+        if not self.camera_ok:
+            if time.time() - self._last_open_try < 4.0 or not self._try_open():
+                return None
         ok, frame = self.cap.read()
-        return frame if ok else None
+        if ok:
+            self._read_fails = 0
+            return frame
+        # 계속 못 읽으면(케이블이 빠짐, 다른 프로그램이 가져감) 연결을 버리고 다시 열어 본다
+        self._read_fails += 1
+        if self._read_fails >= 10:
+            self.cap.release()
+            self.cap = None
+        return None
 
     def release(self):
         if self.cap:
@@ -171,12 +219,13 @@ class Vision:
         """작물 분류. 딥러닝 모델이 있으면 그게 주 수단, 없거나 확신이 낮으면 HSV 폴백.
 
         [중요] 대회 규정상 실제 작물을 반입할 수 없어 레고 브릭으로 대신한다.
-        시연 작물은 상추/옥수수/당근 3종으로 확정됐다 (profiles.py 참고).
+        시연 작물은 상추/옥수수/당근 3종이다 (profiles.py 참고).
         """
         if not self._model_tried:
             self._load_model()
 
         roi = _crop(frame, CROP_ROI)
+        self.last_probs = None   # 이번 스캔에서 모델이 못 돌았으면 이전 값이 남지 않게 비운다
 
         if self._model is not None:
             result = self._classify_crop_model(roi)
@@ -208,6 +257,8 @@ class Vision:
         except Exception as e:
             print("[VISION] 모델 추론 실패, HSV로 넘긴다:", e)
             return None
+
+        self.last_probs = {k: round(p, 3) for k, p in zip(self._class_map, probs.tolist())}
 
         # [진단용] 인식이 잘 안 될 때 어느 클래스를 얼마나 확신했는지 바로
         # 보려고 매 스캔마다 전체 확률을 찍는다. 문제 해결되면 지워도 된다.
@@ -250,21 +301,83 @@ class MockVision:
     """웹캠 없이 개발할 때 쓰는 가짜 비전.
 
     건조도가 서서히 오르고, 물을 주면 떨어진다.
+    cycle(초)을 주면 그 간격으로 작물이 바뀐다 (웹 UI에서 "작물이 바뀌는 순간"을
+    하드웨어 없이 보려고). 가짜 웹캠 화면에는 "MOCK CAMERA"를 박아서 실제 영상과
+    헷갈리지 않게 한다.
     """
 
-    def __init__(self, crop="lettuce"):
+    _ORDER = ["lettuce", "corn", "carrot", "background"]
+    # 브릭 색 (BGR)
+    _BRICK = {"lettuce": (80, 175, 90), "corn": (45, 200, 240), "carrot": (40, 125, 235)}
+
+    def __init__(self, crop="lettuce", cycle=0):
         self._crop = crop
+        self._cycle = cycle
+        self._t0 = time.time()
         self._dryness = 40.0
         self._last = time.time()
+        self.last_probs = None
+        try:
+            import cv2
+            import numpy
+            self.cv2 = cv2      # controller가 이게 있으면 미리보기 JPEG를 만든다
+            self._np = numpy
+        except ImportError:
+            pass                # cv2가 없으면 웹 화면은 "카메라 대기" 상태로 둔다
+
+    def _current(self):
+        """지금 보이는 작물. cycle이 있으면 시간에 따라 돌아가며 바뀐다."""
+        if not self._cycle:
+            return self._crop
+        start = self._ORDER.index(self._crop) if self._crop in self._ORDER else 0
+        step = int((time.time() - self._t0) // self._cycle)
+        return self._ORDER[(start + step) % len(self._ORDER)]
 
     def capture(self):
-        return "MOCK_FRAME"
+        if not hasattr(self, "cv2"):
+            return "MOCK_FRAME"
+        cv2, np = self.cv2, self._np
+        h, w = 480, 640
+        frame = np.full((h, w, 3), (170, 190, 195), np.uint8)               # 책상
+        frame = np.clip(frame + np.random.randint(-6, 7, frame.shape), 0, 255).astype(np.uint8)
+        color = self._BRICK.get(self._current())
+        if color:
+            x1, y1, x2, y2 = int(w * 0.36), int(h * 0.36), int(w * 0.64), int(h * 0.68)
+            cv2.rectangle(frame, (x1 + 6, y1 + 8), (x2 + 6, y2 + 8), (120, 135, 140), -1)   # 그림자
+            cv2.rectangle(frame, (x1, y1), (x2, y2), color, -1)
+            dark = tuple(int(c * 0.7) for c in color)
+            cv2.rectangle(frame, (x1, y1), (x2, y2), dark, 3)
+            for i in range(4):                                              # 레고 돌기
+                for j in range(2):
+                    cx = x1 + int((i + 0.5) * (x2 - x1) / 4)
+                    cy = y1 + int((j + 0.5) * (y2 - y1) / 2)
+                    cv2.circle(frame, (cx, cy), 11, tuple(min(255, int(c * 1.15)) for c in color), -1)
+                    cv2.circle(frame, (cx, cy), 11, dark, 2)
+        cv2.putText(frame, "MOCK CAMERA", (14, h - 16), cv2.FONT_HERSHEY_SIMPLEX, 0.6,
+                    (90, 100, 100), 2, cv2.LINE_AA)
+        return frame
 
     def release(self):
         pass
 
+    def reload_model(self):
+        pass    # 모의 비전은 모델이 없다
+
+    def set_crop(self, crop):
+        """Mock에서 작물을 바꿔 보는 용도 (--mock으로 웹 UI를 개발할 때)."""
+        self._crop = crop
+        self._t0 = time.time()
+
     def classify_crop(self, frame):
-        return self._crop
+        # 웹 UI의 확률 막대를 개발할 수 있게 그럴듯한 확률을 만들어 준다.
+        current = self._current()
+        rest = [k for k in self._ORDER if k != current]
+        noise = [random.random() for _ in rest]
+        scale = 0.08 / sum(noise)
+        probs = {current: round(0.92 + random.random() * 0.06, 3)}
+        probs.update({k: round(n * scale, 3) for k, n in zip(rest, noise)})
+        self.last_probs = probs
+        return current
 
     def soil_dryness(self, frame):
         now = time.time()
@@ -285,11 +398,22 @@ class MockVision:
         return False
 
 
-def build_vision(mock=False, cam_index=0, crop="lettuce"):
+def read_class_map(path=None):
+    """저장된 모델이 아는 클래스 목록. 모델이 없으면 None. torch를 불러오지 않는 가벼운 읽기."""
+    try:
+        with open(path or CLASS_MAP_PATH, "r", encoding="utf-8") as f:
+            names = json.load(f)
+        return names if isinstance(names, list) else None
+    except (OSError, ValueError):
+        return None
+
+
+def build_vision(mock=False, cam_index=0, crop="lettuce", cycle=0):
     if mock:
-        return MockVision(crop=crop)
+        return MockVision(crop=crop, cycle=cycle)
     try:
         return Vision(cam_index=cam_index)
-    except Exception as e:
-        print("[VISION] 웹캠 초기화 실패, Mock으로 대체한다:", e)
+    except ImportError as e:
+        # opencv 자체가 없을 때만 가짜로 대체한다 (웹캠을 못 여는 것과는 다른 문제)
+        print("[VISION] opencv를 쓸 수 없어 Mock으로 대체한다:", e)
         return MockVision(crop=crop)

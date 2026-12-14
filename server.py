@@ -14,14 +14,98 @@
 """
 
 import os
+import socket
 import threading
 import time
 
 from flask import Flask, Response, jsonify, request, send_from_directory
 
-from controller import GROWTH_PHOTO_DIR
-from profiles import get_profile
-from state import VALID_COMMANDS
+from controller import (GROWTH_PHOTO_DIR, HEAT_DANGER_TEMP, LIGHT_HYSTERESIS,
+                        RAIN_HUMIDITY_THRESHOLD)
+from profiles import CROP_PROFILES, get_profile
+import baseline as baseline_mod
+from state import INSTANT_COMMANDS, VALID_COMMANDS
+from training import valid_classes
+
+BASE_DIR = os.path.dirname(os.path.abspath(__file__))
+WEB_DIST = os.path.join(BASE_DIR, "web", "dist")   # 새 웹 UI (npm run build 결과물)
+
+
+def lan_ip():
+    """같은 네트워크의 폰이 접속할 수 있는 이 노트북의 주소. 못 찾으면 None.
+
+    실제로 패킷을 보내지는 않는다(UDP connect는 경로만 고른다).
+    """
+    s = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+    try:
+        s.connect(("10.255.255.255", 1))
+        ip = s.getsockname()[0]
+        return None if ip.startswith("127.") else ip
+    except OSError:
+        return None
+    finally:
+        s.close()
+
+
+def _validate_args(cmd, args, snap):
+    """인자가 있는 명령의 값을 검증한다. 문제가 없으면 None, 있으면 사람이 읽을 오류 문구.
+
+    웹 화면 말고도 같은 네트워크의 누구나 이 API를 부를 수 있으므로, 모터를 돌리는
+    인자는 반드시 서버에서 다시 확인한다 (알려진 모터 ID만, 각도는 작게).
+    """
+    needs_args = {"jog", "set_roles", "flip_sign", "collect_start", "data_clear"}
+    if cmd not in needs_args:
+        return None if args is None else "이 명령은 인자를 받지 않아요"
+    if not isinstance(args, dict):
+        return "인자가 필요해요"
+
+    hw = snap.get("hw") or {}
+    ids = {m["id"] for m in hw.get("motors", [])}
+
+    def is_id(v):
+        return isinstance(v, int) and not isinstance(v, bool) and v in ids
+
+    if cmd == "jog":
+        delta = args.get("delta")
+        if not is_id(args.get("motor_id")):
+            return "연결되지 않은 모터예요"
+        if not (isinstance(delta, int) and not isinstance(delta, bool) and 0 < abs(delta) <= 30):
+            return "각도는 1~30도 사이여야 해요"
+    elif cmd == "set_roles":
+        a, b, s = args.get("vent_a"), args.get("vent_b"), args.get("sprinkler")
+        if not (is_id(a) and is_id(b)):
+            return "환기창 모터 A와 B를 모두 골라야 해요"
+        if s is not None and not is_id(s):
+            return "스프링클러 모터가 올바르지 않아요"
+        chosen = [x for x in (a, b, s) if x is not None]
+        if len(set(chosen)) != len(chosen):
+            return "같은 모터를 두 역할에 쓸 수 없어요"
+    elif cmd == "flip_sign":
+        if args.get("which") not in ("a", "b"):
+            return "a 또는 b여야 해요"
+    elif cmd in ("collect_start", "data_clear"):
+        if args.get("crop") not in valid_classes():
+            return "알 수 없는 작물이에요"
+        target = args.get("target")
+        if cmd == "collect_start" and target is not None:
+            if not (isinstance(target, int) and not isinstance(target, bool) and 5 <= target <= 60):
+                return "사진 장수는 5~60장이어야 해요"
+    return None
+
+
+def _thresholds(profile, crop_key=None, baseline=None):
+    """웹 화면의 기준선 게이지에 쓰는 값. 판단 로직(controller.decide)과 같은 상수를 쓴다.
+    조도 기준은 기본 환경이 저장돼 있으면 그 평상시 밝기에 맞춘 값(baseline.light_levels)이다."""
+    min_lux, light_off = baseline_mod.light_levels(crop_key, profile, baseline)
+    return {
+        "vent_temp": profile["vent_temp"],
+        "vent_alert_temp": profile["vent_temp"] + 3,     # decide()의 alert 경계
+        "dry_limit": profile["dry_limit"],
+        "min_lux": min_lux,
+        "light_off_lux": light_off,
+        "rain_humidity": RAIN_HUMIDITY_THRESHOLD,
+        "heat_danger_temp": HEAT_DANGER_TEMP,
+    }
 
 
 def _growth_info(snap):
@@ -58,7 +142,7 @@ def _growth_info(snap):
     }
 
 
-def create_app(store):
+def create_app(store, port=5000):
     app = Flask(__name__)
 
     # 한글을 \uXXXX 로 escape 하지 않고 그대로 내보낸다.
@@ -84,21 +168,37 @@ def create_app(store):
 
     @app.route("/")
     def index():
-        """테스트용 화면. 휴대폰 브라우저로 바로 열어볼 수 있다.
+        """부스용 새 웹 UI(web/dist). 빌드 전이면 예전 testapp.html로 대신한다."""
+        if os.path.exists(os.path.join(WEB_DIST, "index.html")):
+            return send_from_directory(WEB_DIST, "index.html")
+        return legacy()
 
-        앱이 완성되기 전까지 이걸로 전체 흐름을 확인한다.
-        앱 담당자에게는 참고 구현으로 넘기면 된다.
-        """
-        path = os.path.join(os.path.dirname(os.path.abspath(__file__)),
-                            "testapp.html")
+    @app.route("/legacy")
+    def legacy():
+        """예전 테스트용 화면(testapp.html). 새 웹이 문제일 때의 대비책."""
+        path = os.path.join(BASE_DIR, "testapp.html")
         if not os.path.exists(path):
             return "testapp.html 이 없습니다", 404
         with open(path, "r", encoding="utf-8") as f:
             return Response(f.read(), mimetype="text/html")
 
+    @app.route("/assets/<path:filename>")
+    def web_assets(filename):
+        """Vite 빌드가 만든 JS/CSS/폰트 (web/dist/assets)."""
+        return send_from_directory(os.path.join(WEB_DIST, "assets"), filename)
+
     @app.route("/api/health")
     def health():
         return jsonify({"ok": True})
+
+    @app.route("/api/info")
+    def info():
+        """폰 접속용 주소(QR 코드에 쓴다). 노트북 IP는 서버만 알 수 있다."""
+        ip = lan_ip()
+        return jsonify({
+            "lan_url": "http://%s:%d" % (ip, port) if ip else None,
+            "port": port,
+        })
 
     @app.route("/camera/snapshot.jpg")
     def camera_snapshot():
@@ -125,7 +225,36 @@ def create_app(store):
         """
         snap = store.snapshot()
         growth = _growth_info(snap)
+        profile = get_profile(snap.get("crop_key"))
         return jsonify({
+            # --- 부스 웹 UI용 ---
+            "crop_key": snap.get("crop_key"),
+            "crop_probs": snap.get("crop_probs"),        # {"lettuce": 0.93, ...} 또는 null
+            "reason": snap.get("reason"),                # 판단 근거 한 줄
+            "display_text": snap.get("display_text"),    # Display 모듈에 나가는 두 줄
+            "auto_mode": snap.get("auto_mode"),
+            "sound_on": snap.get("sound_on"),            # 노트북에서 소리가 나는지
+            "hw": snap.get("hw"),                        # 모터 목록/역할/방향/ready (장치 점검 화면용)
+            # --- AI 학습 화면용 ---
+            "collect": snap.get("collect"),              # 사진 촬영 진행
+            "train": snap.get("train"),                  # 학습 진행/결과
+            "dataset": snap.get("dataset"),              # 클래스별 사진 장수
+            "model_classes": snap.get("model_classes"),  # 지금 모델이 아는 클래스
+            "camera_real": snap.get("camera_real"),      # 진짜 웹캠인가
+            "camera_ok": snap.get("camera_ok"),          # 지금 프레임을 받고 있는가
+            "vent_ready": (snap.get("hw") or {}).get("vent_ready", True),
+            "vent_roles_ok": (snap.get("hw") or {}).get("vent_roles_ok", True),
+            "vent_verified": (snap.get("hw") or {}).get("vent_verified", True),
+            "sprinkler_ready": (snap.get("hw") or {}).get("sprinkler_ready", True),
+            "vent_assumed": snap.get("vent_assumed"),    # True면 창문 상태가 사람이 확인 안 된 추정값
+            "hw_error": snap.get("hw_error"),
+            "motor_fault": snap.get("motor_fault"),      # 모터가 안 움직였을 때의 안내            # 장치 통신 오류 (정상이면 null)
+            # 메인 루프가 멈췄는지(updated_at이 오래됨)를 브라우저 시계와 무관하게 판단하려고
+            "server_time": time.time(),
+            "thresholds": _thresholds(profile, snap.get("crop_key"), snap.get("baseline")),
+            "baseline": snap.get("baseline"),            # 부스 기본(평상시) 환경 또는 null
+            "baseline_busy": snap.get("baseline_busy"),
+            "has_camera_frame": store.get_camera_frame() is not None,
             "message": snap["message"],          # 큰 글씨 한 줄
             "short": snap.get("short"),          # Display에 나가는 짧은 단어
             "level": snap["level"],              # good / warn / alert -> 배경색
@@ -152,13 +281,14 @@ def create_app(store):
         """앱 [2] 직접 하기 화면용.
 
         요청 예: {"command": "water"}
-        가능한 값: vent_open, vent_close, water, scan
+        가능한 값: state.VALID_COMMANDS 참고
         """
         if request.method == "OPTIONS":
             return ("", 204)
 
         data = request.get_json(silent=True) or {}
         cmd = data.get("command")
+        args = data.get("args")
 
         if cmd not in VALID_COMMANDS:
             return jsonify({
@@ -167,14 +297,28 @@ def create_app(store):
                 "valid": sorted(VALID_COMMANDS),
             }), 400
 
-        if store.get("busy"):
+        error = _validate_args(cmd, args, store.snapshot())
+        if error:
+            return jsonify({"ok": False, "error": error}), 400
+
+        # 모터를 안 쓰는 명령(자동 on/off 등)은 동작 중에도 받는다
+        if store.get("busy") and cmd not in INSTANT_COMMANDS:
             return jsonify({
                 "ok": False,
                 "error": "지금 다른 동작을 하고 있어요. 잠시 뒤에 눌러주세요",
             }), 409
 
-        store.push_command(cmd, source="app")
+        store.push_command(cmd, source="app", args=args)
         return jsonify({"ok": True, "queued": cmd})
+
+    @app.route("/api/profiles")
+    def get_profiles():
+        """모든 작물의 기준값. "같은 장치, 작물마다 다른 판단"을 나란히 보여주는 화면용."""
+        return jsonify({"items": [
+            {"key": key, "name": p["name"], "note": p.get("note"),
+             "thresholds": _thresholds(p, key, store.get("baseline"))}
+            for key, p in CROP_PROFILES.items()
+        ]})
 
     @app.route("/api/history")
     def get_history():
@@ -209,7 +353,7 @@ def create_app(store):
 
 def start_server(store, host="0.0.0.0", port=5000):
     """Flask를 별도 스레드에서 띄운다. 메인 루프를 막지 않는다."""
-    app = create_app(store)
+    app = create_app(store, port=port)
 
     def run():
         # reloader를 끄지 않으면 스레드에서 문제가 생긴다.

@@ -16,7 +16,24 @@ import time
 from collections import deque
 
 # 앱이 보낼 수 있는 명령 목록. 여기 없는 명령은 거부한다.
-VALID_COMMANDS = {"vent_open", "vent_close", "vent_toggle", "water", "scan", "light_toggle"}
+VALID_COMMANDS = {"vent_open", "vent_close", "vent_toggle", "water", "scan", "light_toggle",
+                  "auto_on", "auto_off", "vent_mark_open", "vent_mark_closed", "sound_test",
+                  # 장치 점검 (웹 운영자 패널): 사람이 눈으로 보며 하나씩 확인한다
+                  "led_test", "display_test", "jog", "vent_test", "set_roles", "flip_sign",
+                  "vent_confirm", "env_baseline", "env_baseline_clear",
+                  # AI 학습 (웹): 사진 촬영 -> 학습 -> 새 모델 적용
+                  "collect_start", "collect_stop", "data_clear", "train_start", "train_stop",
+                  "studio_ping"}
+
+# 액추에이터를 안 움직이는 명령. 모터가 도는 중(busy)에도 받아서 바로 처리한다.
+# (auto_on/off는 모터가 도는 동안 눌러도 버려지면 안 된다)
+# vent_mark_*는 모터를 돌리지 않고 "창문이 지금 실제로 열려/닫혀 있다"고 시스템에 알려주기만 한다.
+INSTANT_COMMANDS = {"scan", "light_toggle", "auto_on", "auto_off",
+                    "vent_mark_open", "vent_mark_closed", "sound_test",
+                    "led_test", "display_test",
+                    # 학습 관련은 모터를 안 쓰므로 환기창이 도는 중에도 받는다
+                    "collect_start", "collect_stop", "data_clear", "train_start", "train_stop",
+                    "studio_ping", "env_baseline", "env_baseline_clear"}
 
 # LED는 생장등으로만 쓴다. 상태색 표시는 앱이 담당한다.
 # light_toggle은 수동 개입("조작은 언제든 할 수 있다") — 자동 로직(update_grow_light)이
@@ -54,7 +71,27 @@ class Store:
             "message": "시작하는 중입니다",
             "short": "준비중",
             "profile_name": "확인 중",
+            "crop_probs": None,       # 분류기의 클래스별 확률 {"lettuce": 0.93, ...}. 웹 화면용
+            "reason": "",             # 지금 판단의 근거 한 줄 (웹 화면용)
+            "display_text": "",       # 실제 Display 모듈에 나가는 두 줄 ("작물\n상태")
+            "auto_mode": True,        # 자동 조치 on/off. 앱에서 바꿀 수 있다
+            "sound_on": False,        # 노트북에서 소리가 나는지 (--mute면 False)
             # 액추에이터
+            # [중요] 환기창은 상대회전이라 시스템은 실제 위치를 모르고 "열려 있다/닫혀 있다"를
+            # 믿고 있을 뿐이다. vent_assumed가 True면 아직 사람이 확인하지 않은 추정값이다
+            # (재조립/재시작 직후). 웹 화면이 "맞는지 확인해 주세요"를 띄운다.
+            "vent_assumed": True,
+            "collect": None,          # 학습 사진 촬영 진행 {active, crop, count, target}
+            "train": None,            # AI 학습 진행 {running, pct, phase, accuracy, ...}
+            "dataset": None,          # 클래스별 학습 사진 장수 {"carrot": 15, ...}
+            "model_classes": None,    # 지금 쓰는 모델이 아는 클래스 (없으면 None)
+            "camera_real": False,     # 진짜 웹캠인가 (모의 화면이 아닌가)
+            "baseline": None,         # 부스의 기본(평상시) 환경 {temperature, humidity, illuminance, saved_at}
+            "baseline_busy": False,   # 기본 환경을 재는 중인가 (5초)
+            "camera_ok": True,        # 진짜 웹캠이 지금 프레임을 주는가 (False면 연결 안 됨/다른 프로그램이 사용 중)
+            "hw": None,               # 하드웨어 구성(모터 목록/역할/방향/ready). 웹의 장치 점검 화면용
+            "motor_fault": None,      # 명령은 갔는데 모터가 안 움직였을 때의 안내 문구 (정상이면 None)
+            "hw_error": None,         # 메인 루프 tick이 실패했을 때의 마지막 오류 (정상이면 None)
             "vent_open": False,
             "sprinkler_on": False,
             "light_on": False,        # 생장등
@@ -82,17 +119,20 @@ class Store:
             return self._state.get(key, default)
 
     # ---------------------------------------------------------- 명령 큐
-    def push_command(self, cmd, source="app"):
-        """앱에서 온 명령을 큐에 넣는다. 유효하지 않으면 False."""
+    def push_command(self, cmd, source="app", args=None):
+        """앱에서 온 명령을 큐에 넣는다. 유효하지 않으면 False.
+
+        args는 jog/set_roles 같은 인자가 필요한 명령용 dict. 값 검증은 server.py가 한다.
+        """
         if cmd not in VALID_COMMANDS:
             return False
         with self._lock:
             # 같은 명령이 이미 대기 중이면 중복으로 쌓지 않는다.
-            # (어르신이 버튼을 여러 번 누르는 상황 대비)
-            if any(c["cmd"] == cmd for c in self._commands):
+            # (어르신이 버튼을 여러 번 누르는 상황 대비) 인자가 다르면 다른 명령이다.
+            if any(c["cmd"] == cmd and c.get("args") == args for c in self._commands):
                 return True
             self._commands.append(
-                {"cmd": cmd, "source": source, "at": time.time()}
+                {"cmd": cmd, "source": source, "at": time.time(), "args": args}
             )
         return True
 

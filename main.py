@@ -21,14 +21,16 @@ import sys
 import time
 
 import hardware as hardware_module
+from audio import build_audio
 from controller import Controller
 from hardware import build_hardware
 from profiles import CROP_PROFILES
 from server import start_server
-from state import Store
+from state import LOG_PATH, Store
 from vision import build_vision
 
 LOOP_INTERVAL = 0.3      # 초. 너무 짧으면 모듈 통신이 밀린다.
+MOCK_LOG_PATH = "log_mock.csv"
 
 
 def _verify_vent_direction(hw):
@@ -75,6 +77,15 @@ def parse_args():
     p.add_argument("--ble", metavar="UUID", default=None,
                    help="BLE 무선 연결 (network uuid)")
     p.add_argument("--cam", type=int, default=0, help="웹캠 인덱스")
+    p.add_argument("--mute", action="store_true",
+                   help="노트북에서 나는 소리(경고음/인식음)를 끈다")
+    p.add_argument("--sound", action="store_true",
+                   help="모의 실행(--mock/--mock-hw)에서도 소리를 낸다 (기본은 무음)")
+    p.add_argument("--mock-crop", choices=list(CROP_PROFILES.keys()), default="lettuce",
+                   help="--mock일 때 가짜 비전이 인식할 작물 (웹 UI 개발용)")
+    p.add_argument("--mock-cycle", type=float, default=0, metavar="SEC",
+                   help="--mock일 때 이 간격(초)마다 작물이 상추→옥수수→당근→없음 순으로 "
+                        "바뀐다. 하드웨어 없이 '작물이 바뀌는 순간'을 웹에서 볼 때 쓴다")
     p.add_argument("--port", type=int, default=5000, help="API 포트")
     p.add_argument("--no-auto", action="store_true",
                    help="자동 조치를 끄고 수동 조작만 받는다")
@@ -122,8 +133,9 @@ def main():
 
     mock_hw = args.mock or args.mock_hw
 
-    store = Store()
-    store.update(mock=mock_hw)
+    # [중요] 모의 실행의 가짜 기록이 실물 실행의 "최근 기록"에 섞이지 않게 파일을 따로 쓴다.
+    store = Store(log_path=MOCK_LOG_PATH if mock_hw else LOG_PATH)
+    store.update(mock=mock_hw, auto_mode=not args.no_auto)
 
     # [중요] state.py는 시작할 때 vent_open=False(닫힘)로 가정한다.
     # 환기창은 상대회전으로 움직이므로(hardware.py 참고), 이 가정이 실제
@@ -150,14 +162,23 @@ def main():
         _verify_vent_direction(hw)
 
     # 2) 비전 준비 (--mock-hw만 줬으면 웹캠은 실물을 쓴다. 실패 시 자동으로 Mock)
-    vision = build_vision(mock=args.mock, cam_index=args.cam)
+    vision = build_vision(mock=args.mock, cam_index=args.cam, crop=args.mock_crop,
+                          cycle=args.mock_cycle)
 
     # 3) API 서버 시작
     start_server(store, port=args.port)
 
     # 4) 제어기
+    # 소리는 MODI Speaker가 아니라 노트북에서 낸다. 모의 실행은 개발 중 시끄러우니 기본 무음.
+    audio = build_audio(mute=args.mute or (mock_hw and not args.sound))
+    # [중요] 모의 비전(--mock)이 만드는 건 가짜(합성) 사진이다. 웹에서 촬영/학습을 해 보더라도
+    # 진짜 data/ models/ 에 섞이거나 진짜 모델을 덮어쓰면 안 되므로 폴더를 따로 쓴다.
+    # (--mock-hw 는 진짜 웹캠이라 진짜 폴더를 쓴다)
+    data_dir, model_dir = ("data_mock", "models_mock") if args.mock else ("data", "models")
     ctrl = Controller(hw, store, vision=vision, camera_preview=args.camera_preview,
-                      force_crop=args.force_crop)
+                      force_crop=args.force_crop, audio=audio,
+                      data_dir=data_dir, model_dir=model_dir,
+                      baseline_path="env_baseline_mock.json" if args.mock else "env_baseline.json")
     if args.force_crop:
         print("[주의] --force-crop %s : 카메라 인식 무시하고 항상 이 작물로 표시함 (촬영용)" % args.force_crop)
 
@@ -190,10 +211,17 @@ def main():
 
             try:
                 ctrl.tick(auto_mode=not args.no_auto)
+                if store.get("hw_error"):
+                    store.update(hw_error=None)
+                    store.add_history("hw_ok", "장치 통신이 다시 정상이 되었습니다")
             except Exception as e:
                 # 한 틱이 실패해도 전체가 죽으면 안 된다.
                 # 시연 중 모듈 하나가 튀어도 계속 돌아가야 한다.
                 print("[경고] tick 실패:", e)
+                # 웹 화면이 "장치 통신 문제"를 바로 보여줄 수 있게 남긴다
+                if not store.get("hw_error"):
+                    store.add_history("hw_error", "장치 통신에 문제가 생겼습니다")
+                store.update(hw_error=str(e)[:160] or e.__class__.__name__)
                 time.sleep(1)
 
             # 1초에 한 번만 콘솔에 출력
@@ -220,6 +248,8 @@ def main():
             hw.close()
         except Exception:
             pass
+        audio.close()
+        ctrl.shutdown()
         if hasattr(vision, "release"):
             vision.release()
 
